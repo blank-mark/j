@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>Cardboard Neon Hands (Optimized)</title>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<style>
+  :root{
+    --bg:#000;
+    --accent:#00d4ff;
+    --white:#ffffff;
+  }
+  html,body{height:100%;margin:0;background:var(--bg);overflow:hidden;-webkit-tap-highlight-color:transparent;}
+  #input_video{position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none;}
+  /* главный холст, на котором рисуем два круга для Cardboard */
+  #output_canvas{
+    position:fixed;left:0;top:0;width:100vw;height:100vh;display:block;
+    /* не зеркалируем тут — зеркалим вручную для каждого глаза если нужно */
+  }
+  #loading-screen{
+    position:fixed;inset:0;display:flex;align-items:center;justify-content:center;z-index:50;background:#000;
+  }
+  .loader{width:48px;height:48px;border-radius:50%;border:4px solid #111;border-top:4px solid var(--white);animation:spin 0.9s linear infinite;}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  /* Упрощённые подсказки */
+  #hint{position:fixed;left:12px;bottom:12px;color:#9aa5b1;font-size:13px;opacity:0.9}
+</style>
+</head>
+<body>
+  <div id="loading-screen"><div class="loader"></div></div>
+  <div id="hint">Cardboard mode — вставь телефон в картон, разведите руки для молний</div>
+  <video id="input_video" playsinline></video>
+  <canvas id="output_canvas"></canvas>
+
+<script>
+/*
+  Версия: оптимизированный Cardboard VR-вид со следующими улучшениями:
+  - Split-screen два круга (левое/правое) — под cardboard.
+  - Отрисовка в offscreen canvas с низким разрешением (экономит CPU/GPU).
+  - Троттлинг отправки кадров в Mediapipe (настройка SEND_FPS).
+  - modelComplexity = 0 + пониженные пороги уверенности — быстрее.
+  - Pool для частиц + cap общего количества частиц.
+  - Упрощённая молния (меньше сегментов).
+  - Простая имитация параллакса (смещение для каждого глаза).
+  Цель: стабильность FPS на телефонах (ориентир >= 30-45 FPS в большинстве устройств).
+*/
+
+const video = document.getElementById('input_video');
+const outCanvas = document.getElementById('output_canvas');
+const outCtx = outCanvas.getContext('2d');
+const loadingScreen = document.getElementById('loading-screen');
+
+let W = 0, H = 0;
+function resize() {
+  outCanvas.width = window.innerWidth;
+  outCanvas.height = window.innerHeight;
+  W = outCanvas.width; H = outCanvas.height;
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* --------------- PERFORMANCE TWEAKS --------------- */
+const OFFSCREEN_WIDTH = 800;   // внутреннее (низкое) разрешение — подгружай меньше пикселей
+const OFFSCREEN_HEIGHT = 450;
+const SEND_FPS = 28;          // сколько кадров/с отправлять в Mediapipe (меньше = легче)
+const PARTICLE_CAP = 80;      // лимит одновременно активных частиц
+const MAX_PARTICLES_PER_EXPLOSION = 10;
+const LIGHTNING_SEG_STEP = 18; // чем больше, тем меньше сегментов
+const MAX_HANDS = 2;
+
+/* offscreen canvas — рисуем всю сцену в маленьком полотне, затем масштабируем и рисуем в два круга */
+const eyeCanvas = document.createElement('canvas');
+eyeCanvas.width = OFFSCREEN_WIDTH;
+eyeCanvas.height = OFFSCREEN_HEIGHT;
+const eyeCtx = eyeCanvas.getContext('2d');
+
+/* particle pooling */
+const particlePool = [];
+const activeParticles = [];
+function createParticle(x,y,color){
+  let p = particlePool.pop();
+  if (!p) {
+    p = {x:0,y:0, sx:0, sy:0, size:0, life:0, decay:0, color:'#00d4ff'};
+  }
+  p.x = x; p.y = y;
+  p.size = Math.random()*4 + 2;
+  p.sx = (Math.random()-0.5)*12;
+  p.sy = (Math.random()-0.5)*12;
+  p.life = 1;
+  p.decay = Math.random()*0.03 + 0.02;
+  p.color = color || '#00d4ff';
+  activeParticles.push(p);
+  // cap
+  if (activeParticles.length > PARTICLE_CAP) {
+    const removed = activeParticles.splice(0, activeParticles.length - PARTICLE_CAP);
+    particlePool.push(...removed);
+  }
+  return p;
+}
+function updateParticles(ctx){
+  for (let i = activeParticles.length -1; i>=0; i--){
+    const p = activeParticles[i];
+    p.x += p.sx; p.y += p.sy;
+    p.size *= 0.96;
+    p.life -= p.decay;
+    if (p.life <= 0 || p.size < 0.6) {
+      particlePool.push(p);
+      activeParticles.splice(i,1);
+      continue;
+    }
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.shadowBlur = 10;
+    ctx.shadowColor = p.color;
+    ctx.fillStyle = "#fff";
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, Math.max(1,p.size), 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+/* упростим рисование молнии — меньше сегментов, быстрый stroke */
+function drawLightningSimple(ctx, x1,y1, x2,y2, intensity=10){
+  const dx = x2-x1, dy = y2-y1;
+  const dist = Math.hypot(dx,dy);
+  const steps = Math.max(3, Math.floor(dist / LIGHTNING_SEG_STEP));
+  ctx.beginPath();
+  ctx.moveTo(x1,y1);
+  for (let i=1;i<steps;i++){
+    const t = i/steps;
+    let tx = x1 + dx * t + (Math.random()-0.5) * intensity;
+    let ty = y1 + dy * t + (Math.random()-0.5) * intensity;
+    ctx.lineTo(tx,ty);
+  }
+  ctx.lineTo(x2,y2);
+  ctx.stroke();
+}
+
+/* генерация взрыва частиц при соединении пальцев (уменьшен объём) */
+function createLineExplosion(x1,y1,x2,y2){
+  const dist = Math.hypot(x2-x1,y2-y1);
+  const steps = Math.max(1, Math.floor(dist / 25));
+  for (let i=0;i<=steps;i++){
+    const t = i/steps;
+    const px = x1 + (x2-x1)*t;
+    const py = y1 + (y2-y1)*t;
+    const cnt = Math.min(MAX_PARTICLES_PER_EXPLOSION, Math.max(4, Math.floor(8 * (1 - t))));
+    for (let j=0;j<cnt;j++){
+      createParticle(px,py, '#00d4ff');
+    }
+  }
+}
+
+/* helpers */
+function getDist(p1,p2){ return Math.hypot(p1.x-p2.x, p1.y-p2.y); }
+function isFist(hand){
+  // легкая проверка — пальцы согнуты (используем y координаты суставов)
+  const tips = [8,12,16,20];
+  const joints = [6,10,14,18];
+  let folded = 0;
+  for (let i=0;i<tips.length;i++){
+    if (!hand[tips[i]] || !hand[joints[i]]) continue;
+    if (hand[tips[i]].y > hand[joints[i]].y) folded++;
+  }
+  return folded >= 3;
+}
+
+/* ---------- Mediapipe Hands setup (оптимизировано) ---------- */
+const hands = new Hands({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` });
+hands.setOptions({
+  maxNumHands: MAX_HANDS,
+  modelComplexity: 0,                // 0 = легкая модель
+  minDetectionConfidence: 0.5,       // понижено
+  minTrackingConfidence: 0.5
+});
+
+/* throttling отправки кадров в Mediapipe */
+let lastSent = 0;
+const SEND_INTERVAL = 1000 / SEND_FPS;
+
+/* обработчик результатов — мы рендерим в offscreen canvas (eyeCtx), затем масштабируем в два круга */
+let lastResults = null;
+function onResults(results){
+  lastResults = results; // используем в основном loop
+  // прячем loading один раз как только получили первый кадр
+  if (loadingScreen.style.display !== 'none') loadingScreen.style.display = 'none';
+}
+hands.onResults(onResults);
+
+/* Camera: используем небольшое разрешение камеры (меньше пикселей = быстрее на телефоне) */
+const camera = new Camera(video, {
+  onFrame: async () => {
+    const now = performance.now();
+    if (now - lastSent >= SEND_INTERVAL) {
+      lastSent = now;
+      // отправляем кадр в hands
+      await hands.send({image: video});
+    }
+    // не ждём — рисуем в основном loop из rAF
+  },
+  // уменьшенное разрешение камеры — экономит ресурсы
+  width: 640,
+  height: 360,
+  facingMode: 'user' // фронтальная — удобно для Cardboard-пользователя
+});
+camera.start();
+
+/* ---------- Main render loop (rAF) ---------- */
+let isConnected = false;
+let connectDebounce = 0;
+
+function renderHandSimple(ctx, landmarks, scaleX=1, offsetX=0, offsetY=0){
+  // landmarks — нормализованные координаты относительно видео
+  const w = eyeCanvas.width, h = eyeCanvas.height;
+  const tips = [4,8,12,16,20].map(i => {
+    const lm = landmarks[i];
+    return {x: lm.x * w, y: lm.y * h};
+  });
+  // пальцевые звенья — небольшие круги
+  ctx.save();
+  ctx.lineWidth = 1;
+  ctx.fillStyle = "#fff";
+  ctx.strokeStyle = "rgba(160,240,255,0.9)";
+  ctx.shadowBlur = 8;
+  ctx.shadowColor = '#00d4ff';
+  for (let p of tips){
+    ctx.beginPath();
+    ctx.arc(p.x + offsetX, p.y + offsetY, 5,0,Math.PI*2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  // линии между кончиками для визуального эффекта (быстрая молния)
+  for (let i=0;i<tips.length-1;i++){
+    ctx.beginPath();
+    ctx.moveTo(tips[i].x + offsetX, tips[i].y + offsetY);
+    ctx.lineTo(tips[i+1].x + offsetX, tips[i+1].y + offsetY);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/* main loop */
+function mainLoop(){
+  requestAnimationFrame(mainLoop);
+
+  // 1) очистка offscreen
+  eyeCtx.clearRect(0,0,eyeCanvas.width, eyeCanvas.height);
+  // рисуем видео в offscreen (уменьшенное) — чтобы работать с landmarks и фонами
+  try {
+    // drawImage может выкинуть, если видео ещё не готов
+    eyeCtx.save();
+    // зеркалим preview (удобно для фронтальной камеры), но при рисовании в глаза мы применим дополнительные трансформации
+    eyeCtx.translate(eyeCanvas.width, 0);
+    eyeCtx.scale(-1, 1);
+    eyeCtx.drawImage(video, 0, 0, eyeCanvas.width, eyeCanvas.height);
+    eyeCtx.restore();
+  } catch(e){ /* игнор */ }
+
+  // 2) рисуем частицы и текущие эффекты на offscreen
+  updateParticles(eyeCtx);
+
+  // 3) если есть последние результаты Mediapipe — рендерим ладони и соединения (оптимизировано)
+  if (lastResults && lastResults.multiHandLandmarks && lastResults.multiHandLandmarks.length > 0){
+    const handsLandmarks = lastResults.multiHandLandmarks;
+    // на offscreen рендерим простые маркеры
+    for (let i=0;i<handsLandmarks.length;i++){
+      renderHandSimple(eyeCtx, handsLandmarks[i]);
+    }
+
+    // логика соединения двух рук: если обе руки и их tips близко — соединяем
+    if (handsLandmarks.length === 2){
+      const h1 = handsLandmarks[0], h2 = handsLandmarks[1];
+      const tipsIdx = [4,8,12,16,20];
+      // вычислим есть ли близость
+      let found = false;
+      for (let i of tipsIdx){
+        for (let j of tipsIdx){
+          if (getDist(h1[i], h2[j]) < 0.06) { found = true; break; }
+        }
+        if (found) break;
+      }
+      if (found && !isConnected && connectDebounce <= 0){
+        // создаём взрыв частиц между всеми кончиками
+        for (let idx of tipsIdx){
+          const p1 = {x: h1[idx].x * eyeCanvas.width, y: h1[idx].y * eyeCanvas.height};
+          const p2 = {x: h2[idx].x * eyeCanvas.width, y: h2[idx].y * eyeCanvas.height};
+          createLineExplosion(p1.x, p1.y, p2.x, p2.y);
+        }
+        isConnected = true;
+        connectDebounce = 8; // краткая защита от спама
+      }
+      if (!found) isConnected = false;
+      if (connectDebounce > 0) connectDebounce--;
+      // если соединены — зарисуем упрощённую молнию между соответствующими tips
+      if (isConnected){
+        eyeCtx.save();
+        eyeCtx.lineWidth = 2.5;
+        eyeCtx.strokeStyle = 'rgba(160,240,255,0.95)';
+        eyeCtx.shadowBlur = 20;
+        eyeCtx.shadowColor = '#00cfff';
+        for (let idx of tipsIdx){
+          const p1 = {x: h1[idx].x * eyeCanvas.width, y: h1[idx].y * eyeCanvas.height};
+          const p2 = {x: h2[idx].x * eyeCanvas.width, y: h2[idx].y * eyeCanvas.height};
+          drawLightningSimple(eyeCtx, p1.x, p1.y, p2.x, p2.y, 12);
+        }
+        eyeCtx.restore();
+      }
+    }
+  }
+
+  // 4) теперь масштабируем и рисуем offscreen в два круга на основном холсте (cardboard)
+  outCtx.clearRect(0,0,W,H);
+
+  // параметры кругов — занимаем высоту почти полностью
+  const diameter = Math.min(H * 0.95, W / 2 * 0.95);
+  const radius = diameter / 2;
+  const centerY = H / 2;
+  const centerLeftX = W / 4;
+  const centerRightX = W * 3 / 4;
+
+  // определим простой стерео оффсет (параллакс) на основе расстояния между ладонями — если две руки видны
+  let stereoPx = 0;
+  if (lastResults && lastResults.multiHandLandmarks && lastResults.multiHandLandmarks.length === 2){
+    const h1 = lastResults.multiHandLandmarks[0], h2 = lastResults.multiHandLandmarks[1];
+    // расстояние между средними кончиками по x
+    const midDist = Math.abs((h1[8].x) - (h2[8].x));
+    // чем ближе руки, тем больше параллакс (invert), clamp
+    stereoPx = Math.max(-30, Math.min(30, (0.35 - midDist) * 140));
+  }
+
+  // draw left eye (slight left offset)
+  outCtx.save();
+  outCtx.beginPath();
+  outCtx.arc(centerLeftX, centerY, radius, 0, Math.PI*2);
+  outCtx.clip();
+  // draw eyeCanvas scaled to diameter (centered) with small parallax
+  // делаем небольшое смещение scale + translate - симулируем смещение взгляда
+  {
+    const sx = diameter / eyeCanvas.width;
+    const sy = diameter / eyeCanvas.height;
+    outCtx.setTransform(sx,0,0,sy, centerLeftX - radius + stereoPx*0.5, centerY - radius);
+    // Left eye — не инвертируем (мы ранее зеркалили видео на offscreen)
+    outCtx.drawImage(eyeCanvas, 0, 0);
+    // сброс transform
+    outCtx.setTransform(1,0,0,1,0,0);
+  }
+  outCtx.restore();
+
+  // draw right eye (mirrored horizontally to better match headset expectations)
+  outCtx.save();
+  outCtx.beginPath();
+  outCtx.arc(centerRightX, centerY, radius, 0, Math.PI*2);
+  outCtx.clip();
+  {
+    const sx = diameter / eyeCanvas.width;
+    const sy = diameter / eyeCanvas.height;
+    // Для правого глаза делаем горизонтальное отражение (как обычно делают в VR при фронтальной камере)
+    outCtx.translate(centerRightX + radius, centerY - radius); // позиция верхнего левого угла после переворота
+    outCtx.scale(-1,1); // зеркалим по X
+    outCtx.scale(sx, sy);
+    outCtx.translate(-eyeCanvas.width/2 + (stereoPx*0.5 / sx), -eyeCanvas.height/2); // небольшой offset для параллакса
+    // проще — рисуем изображение, но уже зеркально
+    outCtx.drawImage(eyeCanvas, 0, 0);
+    // сброс трансформаций:
+    outCtx.setTransform(1,0,0,1,0,0);
+  }
+  outCtx.restore();
+
+  // optional: тонкая окружная окантовка для эстетики
+  outCtx.save();
+  outCtx.lineWidth = Math.max(2, Math.round(window.devicePixelRatio || 1));
+  outCtx.strokeStyle = 'rgba(200,240,255,0.06)';
+  outCtx.beginPath(); outCtx.arc(centerLeftX, centerY, radius-1,0,Math.PI*2); outCtx.stroke();
+  outCtx.beginPath(); outCtx.arc(centerRightX, centerY, radius-1,0,Math.PI*2); outCtx.stroke();
+  outCtx.restore();
+}
+
+/* стартуем главный цикл */
+requestAnimationFrame(mainLoop);
+
+/* немножко пользовательских подсказок — коснемся настроек для ещё лучшего FPS */
+console.log('Cardboard neon hands — optimized mode active. Tips: lower OFFSCREEN_WIDTH/HEIGHT or SEND_FPS for even higher FPS.');
+
+/* Короткие инструкции: если хочется ещё быстрее, установи OFFSCREEN_WIDTH = 640 или 512, и SEND_FPS = 20. */
+
+</script>
+</body>
+</html>
