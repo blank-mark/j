@@ -1,0 +1,845 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Neon Blue Skeleton Laser</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    
+    <style>
+        :root {
+            --neon-blue: #00f2ff;
+            --laser-red: #ff0000;
+            --selection-yellow: #ffff00;
+            --dark-bg: #000000;
+        }
+
+        body, html {
+            margin: 0; padding: 0;
+            width: 100%; height: 100%;
+            overflow: hidden;
+            background-color: var(--dark-bg);
+        }
+
+        /* keep the video element hidden (we draw it onto the canvas) */
+        #input_video { 
+            position: absolute;
+            visibility: hidden;
+            width: 1px; height: 1px;
+            transform: scaleX(-1);
+        }
+
+        /* canvas displays the video + effects */
+        #output_canvas {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100vw; height: 100vh;
+            z-index: 5;
+            transform: scaleX(-1);
+            touch-action: none;
+            display: block;
+            background: transparent;
+        }
+
+        #loading-screen {
+            position: fixed;
+            top: 0; left: 0;
+            width: 100%; height: 100%;
+            background: #000;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            z-index: 100;
+        }
+
+        .loader {
+            width: 50px; height: 50px;
+            border: 3px solid #111;
+            border-top: 3px solid var(--neon-blue);
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+        }
+
+        @keyframes spin { 100% { transform: rotate(360deg); } }
+
+        /* small hint text */
+        #hint {
+            position: fixed;
+            bottom: 14px;
+            left: 50%;
+            transform: translateX(-50%);
+            color: rgba(255,255,255,0.9);
+            font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+            font-size: 14px;
+            background: rgba(0,0,0,0.45);
+            padding: 8px 12px;
+            border-radius: 10px;
+            z-index: 110;
+            pointer-events: none;
+        }
+
+        /* status badges */
+        #status {
+            position: fixed;
+            top: 12px;
+            left: 12px;
+            z-index: 120;
+            display: flex;
+            gap: 8px;
+            font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+            font-size: 13px;
+        }
+        .badge {
+            background: rgba(0,0,0,0.55);
+            color: #e8ffff;
+            padding: 6px 8px;
+            border-radius: 8px;
+            border: 1px solid rgba(255,255,255,0.04);
+            box-shadow: 0 2px 8px rgba(0,0,0,0.6);
+        }
+        .badge .title { font-weight: 600; display:block; }
+        .badge .val { font-size: 12px; opacity: 0.85; }
+
+        /* water surface visual */
+        #water-overlay {
+            pointer-events: none;
+            position: absolute;
+            left: 0; right: 0; bottom: 0;
+            height: 28vh; /* visual only, physics uses saved constant */
+            z-index: 8;
+            mix-blend-mode: screen;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="loading-screen">
+        <div class="loader"></div>
+    </div>
+
+    <video id="input_video" playsinline></video>
+    <canvas id="output_canvas"></canvas>
+    <div id="hint">Pinch (index + thumb) OR close full fist with 5 fingers to grab/throw the cube — clap two hands near each other to spawn another cube. Press <b>F</b> to toggle hand model, <b>G</b> to toggle water.</div>
+
+    <div id="status">
+        <div class="badge"><span class="title">Hands</span><span id="modeBadge" class="val">model</span></div>
+        <div class="badge"><span class="title">Water</span><span id="waterBadge" class="val">on</span></div>
+    </div>
+
+    <div id="water-overlay"></div>
+
+    <script>
+        const videoElement = document.getElementById('input_video');
+        const canvasElement = document.getElementById('output_canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const loadingScreen = document.getElementById('loading-screen');
+        const modeBadge = document.getElementById('modeBadge');
+        const waterBadge = document.getElementById('waterBadge');
+        const waterOverlay = document.getElementById('water-overlay');
+
+        let drawings = []; 
+        let particles = [];
+        let currentPaths = {};
+        let selectedDrawings = {};
+        let isDragging = {};
+        let lastFingerPos = {};
+
+        function setupCanvas() {
+            canvasElement.width = window.innerWidth;
+            canvasElement.height = window.innerHeight;
+            // adapt water overlay size/position
+            waterOverlay.style.height = Math.round(canvasElement.height * 0.28) + "px";
+            waterOverlay.style.bottom = "0px";
+            renderWaterVisual();
+        }
+        window.addEventListener('resize', setupCanvas);
+        setupCanvas();
+
+        // -------------------
+        // small particle spark system (kept from previous)
+        // -------------------
+        class Spark {
+            constructor(x, y) {
+                this.x = x;
+                this.y = y;
+                const angle = Math.random() * Math.PI * 2;
+                const force = Math.random() * 15 + 10;
+                this.speedX = Math.cos(angle) * force;
+                this.speedY = Math.sin(angle) * force;
+                
+                this.life = 1.0;
+                this.decay = Math.random() * 0.03 + 0.015;
+                this.gravity = 0.45;
+                this.friction = 0.96; 
+            }
+
+            update() {
+                this.speedX *= this.friction;
+                this.speedY *= this.friction;
+                this.speedY += this.gravity;
+                this.x += this.speedX;
+                this.y += this.speedY;
+                this.life -= this.decay;
+            }
+
+            draw() {
+                if (this.life <= 0) return;
+
+                let r, g, b;
+                if (this.life > 0.8) {
+                    r = 255; g = 255; b = 200; 
+                } else if (this.life > 0.4) {
+                    r = 255; g = 200; b = 50;  
+                } else {
+                    r = 200; g = 50; b = 0;    
+                }
+
+                canvasCtx.save();
+                canvasCtx.globalAlpha = this.life;
+                canvasCtx.strokeStyle = `rgb(${r},${g},${b})`;
+                canvasCtx.lineWidth = 1.5 * this.life;
+                canvasCtx.lineCap = 'round';
+                
+                canvasCtx.shadowBlur = 8 * this.life;
+                canvasCtx.shadowColor = `rgb(${r},${g},${b})`;
+
+                canvasCtx.beginPath();
+                canvasCtx.moveTo(this.x, this.y);
+                const tailX = this.x - this.speedX * 0.8;
+                const tailY = this.y - this.speedY * 0.8;
+                canvasCtx.lineTo(tailX, tailY);
+                canvasCtx.stroke();
+                canvasCtx.restore();
+            }
+        }
+
+        function createSparkEffect(x, y, count = null) {
+            const cnt = count ?? (Math.floor(Math.random() * 4) + 3);
+            for (let i = 0; i < cnt; i++) {
+                particles.push(new Spark(x, y));
+            }
+            if (particles.length > 1200) particles.splice(0, particles.length - 1200);
+        }
+
+        function updateParticles() {
+            for (let i = particles.length - 1; i >= 0; i--) {
+                particles[i].update();
+                particles[i].draw();
+                if (particles[i].life <= 0) particles.splice(i, 1);
+            }
+        }
+
+        // -------------------
+        // utility functions kept from previous file
+        // -------------------
+        function getDistance(p1, p2) {
+            return Math.sqrt(
+                Math.pow((p1.x - p2.x) * canvasElement.width, 2) + 
+                Math.pow((p1.y - p2.y) * canvasElement.height, 2)
+            );
+        }
+
+        // -------------------
+        // determine pinch & fist
+        // -------------------
+        function isPinch(landmarks) {
+            // same as before: small distance between thumb tip and index tip
+            return getDistance(landmarks[4], landmarks[8]) < 45;
+        }
+
+        function isFist(landmarks) {
+            // heuristic: each fingertip is significantly closer to wrist/palm center than pip joints => curled
+            // compute palm center ~ average of wrist(0), index_mcp(5), pinky_mcp(17)
+            const palmX = (landmarks[0].x + landmarks[5].x + landmarks[17].x) / 3;
+            const palmY = (landmarks[0].y + landmarks[5].y + landmarks[17].y) / 3;
+            // measure normalized distances and compare
+            const tips = [8, 12, 16, 20, 4]; // index..pinky, thumb
+            let folded = 0;
+            for (const t of tips) {
+                const dx = (landmarks[t].x - palmX) * canvasElement.width;
+                const dy = (landmarks[t].y - palmY) * canvasElement.height;
+                const dist = Math.hypot(dx, dy);
+                // threshold: if tip is within ~110 px of palm center OR tip y > pip y (folded inward)
+                const pip = (t === 4) ? 3 : (t - 2); // approximate pip for thumb use 3
+                const foldedByY = (landmarks[t].y > landmarks[pip].y + 0.01); // tip lower than pip
+                if (dist < 110 || foldedByY) folded++;
+            }
+            // consider as fist if 4 or 5 fingers folded
+            return folded >= 4;
+        }
+
+        // -------------------
+        // Drawing hand model (filled hand) — new "normal hand" visual
+        // -------------------
+        function drawHandModel(landmarks) {
+            // We'll draw a filled hand shape by creating a smooth polygon through key landmark points
+            canvasCtx.save();
+            // create gradient for palm
+            const cx = (landmarks[0].x + landmarks[9].x) / 2 * canvasElement.width;
+            const cy = (landmarks[0].y + landmarks[9].y) / 2 * canvasElement.height;
+            const g = canvasCtx.createRadialGradient(cx, cy, 10, cx, cy, 220);
+            g.addColorStop(0, 'rgba(230,255,255,0.18)');
+            g.addColorStop(1, 'rgba(0,242,255,0.03)');
+            canvasCtx.fillStyle = g;
+            canvasCtx.strokeStyle = 'rgba(230,255,255,0.9)';
+            canvasCtx.lineWidth = 2;
+
+            // pick a sequence: wrist -> thumb base -> thumb joints -> index joints -> middle -> ring -> pinky -> wrist
+            const seqIdx = [0, 1, 2, 3, 4, 8, 12, 16, 20, 17, 13, 9, 5, 0];
+            // draw smooth shape using quadratic curves
+            canvasCtx.beginPath();
+            for (let i = 0; i < seqIdx.length; i++) {
+                const idx = seqIdx[i];
+                const x = landmarks[idx].x * canvasElement.width;
+                const y = landmarks[idx].y * canvasElement.height;
+                if (i === 0) canvasCtx.moveTo(x, y);
+                else {
+                    const px = landmarks[seqIdx[i-1]].x * canvasElement.width;
+                    const py = landmarks[seqIdx[i-1]].y * canvasElement.height;
+                    // mid point
+                    const mx = (px + x) / 2;
+                    const my = (py + y) / 2;
+                    canvasCtx.quadraticCurveTo(px, py, mx, my);
+                }
+            }
+            canvasCtx.closePath();
+            canvasCtx.fill();
+
+            // draw finger highlights
+            for (let f of [1,2,3,4]) {
+                const tip = landmarks[f*4];
+                canvasCtx.beginPath();
+                canvasCtx.arc(tip.x * canvasElement.width, tip.y * canvasElement.height, 6, 0, Math.PI*2);
+                canvasCtx.fillStyle = 'rgba(232,255,255,0.18)';
+                canvasCtx.fill();
+            }
+
+            // subtle outline
+            canvasCtx.globalAlpha = 0.95;
+            canvasCtx.stroke();
+            canvasCtx.restore();
+        }
+
+        // keep original skeleton drawing for fallback
+        function drawNeonSkeleton(landmarks) {
+            const blue = '#00f2ff';
+            canvasCtx.save();
+            canvasCtx.shadowBlur = 15;
+            canvasCtx.shadowColor = blue;
+            canvasCtx.strokeStyle = blue;
+            canvasCtx.lineWidth = 3;
+
+            const connections = [
+                [0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],
+                [5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],
+                [13,17],[17,18],[18,19],[19,20],[0,17]
+            ];
+
+            connections.forEach(([a, b]) => {
+                canvasCtx.beginPath();
+                canvasCtx.moveTo(landmarks[a].x * canvasElement.width, landmarks[a].y * canvasElement.height);
+                canvasCtx.lineTo(landmarks[b].x * canvasElement.width, landmarks[b].y * canvasElement.height);
+                canvasCtx.stroke();
+            });
+
+            canvasCtx.fillStyle = blue;
+            landmarks.forEach(point => {
+                canvasCtx.beginPath();
+                canvasCtx.arc(point.x * canvasElement.width, point.y * canvasElement.height, 4, 0, Math.PI * 2);
+                canvasCtx.fill();
+            });
+            canvasCtx.restore();
+        }
+
+        // -------------------
+        // Mediapipe / AR plumbing (mostly unchanged, with enhancements)
+        // -------------------
+
+        const hands = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+        });
+
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.85,
+            minTrackingConfidence: 0.75
+        });
+
+        // -------------------
+        // AR cube with physics improvements (supporting water and full-hand grab)
+        // -------------------
+        function mpZToDepth(zNormalized) {
+            return Math.min(Math.max((zNormalized + 0.3) / 0.6, 0), 1);
+        }
+
+        class Cube {
+            constructor(x, y, z = 0.4, size = 120) {
+                this.x = x;
+                this.y = y;
+                this.z = z;
+                this.size = size;
+                this.vx = 0; this.vy = 0; this.vz = 0;
+                this.rx = 0; this.ry = 0; this.rz = 0;
+                this.heldBy = null;
+                this.offset = {x:0,y:0,z:0};
+                this.mass = 1;
+                this.color = `hsl(${Math.random()*360}, 100%, 60%)`;
+                this._inWater = false;
+            }
+
+            physicsStep(dt) {
+                // water physics variables from global controls
+                const waterEnabledLocal = window.__waterEnabled;
+                const waterSurfaceY = window.__waterLevelY || (canvasElement.height * 0.72); // pixel Y of surface
+                // size scales with z (closer -> larger)
+                const effectiveSize = this.size * (1 - this.z * 0.5);
+
+                if (this.heldBy) {
+                    // when held, follow is applied by controller; damp velocities
+                    this.vx *= 0.92;
+                    this.vy *= 0.92;
+                    this.vz *= 0.92;
+                } else {
+                    // gravity (pixels/s^2)
+                    let gravity = 1800;
+                    // apply buoyancy when submerged
+                    if (waterEnabledLocal && (this.y + effectiveSize*0.5) > waterSurfaceY) {
+                        const submerged = Math.min(Math.max((this.y + effectiveSize*0.5 - waterSurfaceY) / effectiveSize, 0), 1);
+                        const buoyancy = 2400 * submerged; // strong upward force
+                        this.vy -= buoyancy * dt / Math.max(this.mass, 0.1);
+                        // water drag
+                        const waterDrag = 0.6 + 0.9 * submerged;
+                        this.vx *= (1 - (1 - waterDrag) * dt * 6);
+                        this.vy *= (1 - (1 - waterDrag) * dt * 6);
+                        this.vz *= (1 - (1 - waterDrag) * dt * 6);
+                        this._inWater = true;
+                    } else {
+                        this._inWater = false;
+                    }
+
+                    this.vy += gravity * dt;
+
+                    // air drag
+                    const drag = 0.995;
+                    this.vx *= drag;
+                    this.vy *= drag;
+                    this.vz *= drag;
+
+                    // integrate
+                    this.x += this.vx * dt;
+                    this.y += this.vy * dt;
+                    this.z += this.vz * dt;
+
+                    // floor collision
+                    const floorY = canvasElement.height - 40;
+                    if (!this._inWater) {
+                        if (this.y + effectiveSize*0.5 > floorY) {
+                            this.y = floorY - effectiveSize*0.5;
+                            if (Math.abs(this.vy) > 70) {
+                                this.vy = -this.vy * 0.52;
+                                this.vx *= 0.8;
+                            } else {
+                                this.vy = 0;
+                                this.vx *= 0.7;
+                            }
+                            createSplashEffect(this.x, this.y, Math.min(6, Math.round(effectiveSize/40)));
+                        }
+                    } else {
+                        // if in water, damp vertical bounces
+                        if (this.y + effectiveSize*0.5 > canvasElement.height - 10) {
+                            this.y = canvasElement.height - 10 - effectiveSize*0.5;
+                            this.vy *= -0.12;
+                            this.vx *= 0.7;
+                        }
+                    }
+
+                    // wall collisions
+                    if (this.x - effectiveSize*0.5 < 0) {
+                        this.x = effectiveSize*0.5;
+                        this.vx = -this.vx * 0.6;
+                    }
+                    if (this.x + effectiveSize*0.5 > canvasElement.width) {
+                        this.x = canvasElement.width - effectiveSize*0.5;
+                        this.vx = -this.vx * 0.6;
+                    }
+
+                    // clamp z
+                    if (this.z < 0) { this.z = 0; this.vz = Math.abs(this.vz) * 0.3; }
+                    if (this.z > 1) { this.z = 1; this.vz = -Math.abs(this.vz) * 0.3; }
+                }
+
+                // rotation influenced by velocity
+                this.rx += this.vx * 0.0008;
+                this.ry += this.vy * 0.0006;
+                this.rz += this.vz * 0.002;
+            }
+
+            getProjectedCorners() {
+                const depthScale = 1 / (1 + this.z * 1.8); 
+                const s = this.size * depthScale;
+                const hw = s * 0.5;
+                const hh = s * 0.5;
+                const backOffset = 0.4 * s;
+                const rx = this.rx, ry = this.ry, rz = this.rz;
+                const front = [
+                    {x: this.x - hw, y: this.y - hh},
+                    {x: this.x + hw, y: this.y - hh},
+                    {x: this.x + hw, y: this.y + hh},
+                    {x: this.x - hw, y: this.y + hh},
+                ];
+                const bx = backOffset * Math.sin(ry) - backOffset * Math.sin(rz);
+                const by = -backOffset * Math.sin(rx) - backOffset * Math.cos(ry) * 0.4;
+                const back = front.map(p => ({x: p.x + bx, y: p.y + by}));
+                return {front, back, s, depthScale};
+            }
+
+            draw(ctx) {
+                ctx.save();
+                ctx.shadowBlur = 28;
+                ctx.shadowColor = this.color;
+                const {front, back} = this.getProjectedCorners();
+
+                ctx.globalAlpha = 0.95;
+                ctx.beginPath();
+                ctx.moveTo(front[0].x, front[0].y);
+                ctx.lineTo(front[1].x, front[1].y);
+                ctx.lineTo(back[1].x, back[1].y);
+                ctx.lineTo(back[0].x, back[0].y);
+                ctx.closePath();
+                ctx.fillStyle = hexToRgba(this.color, 0.12);
+                ctx.fill();
+
+                ctx.beginPath();
+                ctx.moveTo(front[1].x, front[1].y);
+                ctx.lineTo(front[2].x, front[2].y);
+                ctx.lineTo(back[2].x, back[2].y);
+                ctx.lineTo(back[1].x, back[1].y);
+                ctx.closePath();
+                ctx.fillStyle = hexToRgba(this.color, 0.09);
+                ctx.fill();
+
+                ctx.beginPath();
+                ctx.moveTo(front[0].x, front[0].y);
+                ctx.lineTo(front[1].x, front[1].y);
+                ctx.lineTo(front[2].x, front[2].y);
+                ctx.lineTo(front[3].x, front[3].y);
+                ctx.closePath();
+                ctx.fillStyle = hexToRgba(this.color, 0.13);
+                ctx.fill();
+
+                ctx.lineWidth = 2;
+                ctx.strokeStyle = "#e8ffff";
+                ctx.beginPath();
+                for (let i = 0; i < front.length; i++) {
+                    const p = front[i];
+                    if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+                }
+                ctx.closePath();
+                ctx.stroke();
+
+                ctx.beginPath();
+                for (let i = 0; i < front.length; i++) {
+                    ctx.moveTo(front[i].x, front[i].y);
+                    ctx.lineTo(back[i].x, back[i].y);
+                }
+                ctx.stroke();
+
+                ctx.restore();
+
+                if (this.heldBy) {
+                    ctx.save();
+                    ctx.shadowBlur = 36;
+                    ctx.shadowColor = "#ffff77";
+                    ctx.fillStyle = "rgba(255,255,119,0.06)";
+                    ctx.beginPath();
+                    ctx.ellipse(this.x, this.y, this.size * 0.9, this.size * 0.5, 0, 0, Math.PI*2);
+                    ctx.fill();
+                    ctx.restore();
+                }
+            }
+        }
+
+        function hexToRgba(hex, alpha) {
+            if (hex.startsWith("hsl")) {
+                return `rgba(230,255,255,${alpha})`;
+            }
+            if (hex[0] === '#') {
+                const bigint = parseInt(hex.slice(1), 16);
+                const r = (bigint >> 16) & 255;
+                const g = (bigint >> 8) & 255;
+                const b = bigint & 255;
+                return `rgba(${r},${g},${b},${alpha})`;
+            }
+            return `rgba(230,255,255,${alpha})`;
+        }
+
+        // splash helper for water
+        function createSplashEffect(x, y, strength = 6) {
+            for (let i=0;i<strength;i++) createSparkEffect(x + (Math.random()-0.5)*40, y - Math.random()*20, 1);
+        }
+
+        // world
+        const cubes = [];
+        cubes.push(new Cube(canvasElement.width * 0.5, canvasElement.height * 0.45, 0.4, 160));
+
+        const handHistory = {};
+
+        function spawnCubeAt(x, y, z) {
+            const c = new Cube(x, y, z, 120 + Math.random()*80);
+            cubes.push(c);
+            return c;
+        }
+
+        function findNearestCube(x, y, zApprox = 0.5, maxDist = 220) {
+            let best = null;
+            let bestDist = maxDist;
+            for (const c of cubes) {
+                const dx = c.x - x;
+                const dy = c.y - y;
+                const dz = (c.z - zApprox) * 400;
+                const dist = Math.hypot(dx, dy, dz);
+                if (dist < bestDist) { bestDist = dist; best = c; }
+            }
+            return best;
+        }
+
+        function handMidAndDepth(hand) {
+            const ix = hand[8], tx = hand[4];
+            const mx = (ix.x + tx.x) * 0.5 * canvasElement.width;
+            const my = (ix.y + tx.y) * 0.5 * canvasElement.height;
+            const mz = mpZToDepth((ix.z + tx.z) * 0.5);
+            return {x: mx, y: my, z: mz, rawIndex: ix, rawThumb: tx};
+        }
+
+        function computeHandVelocity(handId) {
+            const h = handHistory[handId];
+            if (!h || h.length < 2) return {vx: 0, vy: 0, vz: 0};
+            const last = h[h.length - 1];
+            let prev = h[0];
+            for (let i = h.length - 2; i >= 0; i--) {
+                const dt = last.t - h[i].t;
+                if (dt >= 0.06) { prev = h[i]; break; }
+            }
+            const dt = Math.max(0.001, last.t - prev.t);
+            const vx = (last.x - prev.x) / dt;
+            const vy = (last.y - prev.y) / dt;
+            const vz = (last.z - prev.z) / dt;
+            return {vx, vy, vz};
+        }
+
+        // -------------------
+        // toggles and global flags (user requested F & G keys)
+        // -------------------
+        window.__useHandModel = true; // F toggles between hand model and skeleton
+        window.__waterEnabled = true; // G toggles water physics
+        // water surface pixel Y (top of water region)
+        window.__waterLevelY = canvasElement.height * 0.72;
+
+        function updateBadges() {
+            modeBadge.textContent = window.__useHandModel ? "model" : "skeleton";
+            waterBadge.textContent = window.__waterEnabled ? "on" : "off";
+            // water visual
+            renderWaterVisual();
+        }
+
+        // paint water visual overlay (simple gradient + ripples placeholder)
+        function renderWaterVisual() {
+            const h = canvasElement.height;
+            const surfaceY = window.__waterLevelY = Math.round(h * 0.72);
+            const overlayH = h - surfaceY;
+            waterOverlay.style.height = overlayH + "px";
+            waterOverlay.style.top = surfaceY + "px";
+            // draw into an offscreen canvas and set as background
+            const off = document.createElement('canvas');
+            off.width = canvasElement.width;
+            off.height = overlayH;
+            const ctx = off.getContext('2d');
+            // gradient
+            const g = ctx.createLinearGradient(0,0,0,overlayH);
+            g.addColorStop(0, 'rgba(0,200,255,0.08)');
+            g.addColorStop(1, 'rgba(0,40,80,0.18)');
+            ctx.fillStyle = g;
+            ctx.fillRect(0,0,off.width,off.height);
+            // subtle wave lines
+            ctx.strokeStyle = 'rgba(200,255,255,0.035)';
+            ctx.lineWidth = 1;
+            for (let i=0;i<6;i++) {
+                ctx.beginPath();
+                const y = 6 + i * (overlayH/6);
+                ctx.moveTo(0, y + Math.sin(i + performance.now()/2000)*3);
+                ctx.quadraticCurveTo(off.width*0.5, y+8, off.width, y + Math.sin(i+1)*3);
+                ctx.stroke();
+            }
+            waterOverlay.style.backgroundImage = `url(${off.toDataURL()})`;
+            waterOverlay.style.opacity = window.__waterEnabled ? '1' : '0.0';
+        }
+
+        // keyboard toggles
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'f' || e.key === 'F') {
+                window.__useHandModel = !window.__useHandModel;
+                updateBadges();
+            } else if (e.key === 'g' || e.key === 'G') {
+                window.__waterEnabled = !window.__waterEnabled;
+                updateBadges();
+            }
+        });
+
+        updateBadges();
+
+        // -------------------
+        // AR results handler (enhanced)
+        // -------------------
+        function arOnResults(results) {
+            if (loadingScreen.style.display !== 'none') loadingScreen.style.display = 'none';
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+            try {
+                if (videoElement && videoElement.readyState >= 2) {
+                    canvasCtx.drawImage(videoElement, 0, 0, canvasElement.width, canvasElement.height);
+                    canvasCtx.fillStyle = 'rgba(0,0,0,0.22)';
+                    canvasCtx.fillRect(0, 0, canvasElement.width, canvasElement.height);
+                } else {
+                    canvasCtx.fillStyle = '#000000';
+                    canvasCtx.fillRect(0, 0, canvasElement.width, canvasElement.height);
+                }
+            } catch (e) {
+                canvasCtx.fillStyle = '#000000';
+                canvasCtx.fillRect(0, 0, canvasElement.width, canvasElement.height);
+            }
+
+            updateParticles();
+
+            const now = performance.now() / 1000;
+
+            const detectedHands = (results.multiHandLandmarks && results.multiHandLandmarks.length) ? results.multiHandLandmarks : [];
+
+            // spawn on clap
+            if (detectedHands.length === 2) {
+                const h0 = detectedHands[0][0], h1 = detectedHands[1][0];
+                const dx = (h0.x - h1.x) * canvasElement.width;
+                const dy = (h0.y - h1.y) * canvasElement.height;
+                if (Math.sqrt(dx*dx + dy*dy) < 70) {
+                    const midx = canvasElement.width * 0.5 + (Math.random()-0.5)*80;
+                    const midy = canvasElement.height * 0.35 + (Math.random()-0.5)*50;
+                    spawnCubeAt(midx, midy, 0.3 + Math.random()*0.4);
+                }
+            }
+
+            const handsThisFrame = {};
+
+            detectedHands.forEach((hand, idx) => {
+                const handId = `hand${idx}`;
+                handsThisFrame[handId] = true;
+                const pinchDist = getDistance(hand[4], hand[8]);
+                const {x: midX, y: midY, z: midZ} = handMidAndDepth(hand);
+
+                if (!handHistory[handId]) handHistory[handId] = [];
+                handHistory[handId].push({t: now, x: midX, y: midY, z: midZ});
+                while (handHistory[handId].length > 12) handHistory[handId].shift();
+
+                // draw chosen hand visual
+                if (window.__useHandModel) drawHandModel(hand);
+                else drawNeonSkeleton(hand);
+
+                // grabbing logic: allow pinch OR full fist (5 fingers)
+                const pinching = isPinch(hand);
+                const fist = isFist(hand);
+                const isGrabbing = pinching || fist;
+
+                if (isGrabbing) {
+                    let heldCube = cubes.find(c => c.heldBy === handId);
+                    if (!heldCube) {
+                        const nearest = findNearestCube(midX, midY, midZ, 240);
+                        if (nearest && !nearest.heldBy) {
+                            nearest.heldBy = handId;
+                            nearest.offset.x = nearest.x - midX;
+                            nearest.offset.y = nearest.y - midY;
+                            nearest.offset.z = nearest.z - midZ;
+                        }
+                        heldCube = nearest;
+                    }
+                    if (heldCube) {
+                        const followX = midX + heldCube.offset.x;
+                        const followY = midY + heldCube.offset.y;
+                        const followZ = Math.min(Math.max(midZ + heldCube.offset.z, 0), 1);
+                        heldCube.x += (followX - heldCube.x) * 0.5;
+                        heldCube.y += (followY - heldCube.y) * 0.5;
+                        heldCube.z += (followZ - heldCube.z) * 0.5;
+                        // small rotation/wobble when multi-finger holding
+                        if (fist && !pinching) {
+                            heldCube.rx += 0.01;
+                            heldCube.ry += 0.008;
+                        }
+                        heldCube.vx = 0;
+                        heldCube.vy = 0;
+                        heldCube.vz = 0;
+                        if (Math.random() < 0.06) createSparkEffect(heldCube.x, heldCube.y);
+                    }
+                } else {
+                    // release any cube held by this hand
+                    const heldCube = cubes.find(c => c.heldBy === handId);
+                    if (heldCube) {
+                        const hv = computeHandVelocity(handId);
+                        const throwMultiplier = 0.65 + Math.random()*0.45;
+                        heldCube.vx = hv.vx * throwMultiplier;
+                        heldCube.vy = hv.vy * throwMultiplier;
+                        heldCube.vz = hv.vz * 0.7;
+                        heldCube.heldBy = null;
+                        // if thrown into water -> splash
+                        if (window.__waterEnabled && (heldCube.y + heldCube.size*0.5) > window.__waterLevelY) {
+                            createSplashEffect(heldCube.x, heldCube.y, 8);
+                        } else {
+                            createSparkEffect(heldCube.x, heldCube.y, 6);
+                        }
+                    }
+                }
+            });
+
+            for (const hid in handHistory) {
+                if (!handsThisFrame[hid]) {
+                    handHistory[hid] = handHistory[hid].slice(-4);
+                }
+            }
+
+            // physics update fixed-step
+            const dt = 1 / 60;
+            for (const c of cubes) c.physicsStep(dt);
+
+            // draw cubes
+            for (const c of cubes) c.draw(canvasCtx);
+
+            // limit number of cubes
+            if (cubes.length > 10) cubes.splice(0, cubes.length - 10);
+
+            canvasCtx.restore();
+        }
+
+        hands.onResults(arOnResults);
+
+        // -------------------
+        // camera start (unchanged)
+        // -------------------
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 1280, height: 720
+        });
+
+        camera.start().catch(err => {
+            console.error('camera start failed:', err);
+            loadingScreen.style.display = 'none';
+            canvasCtx.fillStyle = '#000';
+            canvasCtx.fillRect(0, 0, canvasElement.width, canvasElement.height);
+        });
+
+        // initial water visual setup
+        renderWaterVisual();
+
+    </script>
+</body>
+</html>

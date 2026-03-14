@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Barmaq Quşu - Skelet İlə</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: sans-serif; }
+        canvas { display: block; border-radius: 12px; cursor: pointer; }
+        #video { display: none; }
+        #loading { 
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%; 
+            background: #000; color: white; display: flex; 
+            flex-direction: column; justify-content: center; align-items: center; z-index: 100; 
+        }
+        .spinner { border: 4px solid rgba(255,255,255,0.1); border-top: 4px solid #f59e0b; border-radius: 50%; width: 50px; height: 50px; animation: spin 1s linear infinite; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        
+        #bonusContainer {
+            position: absolute;
+            top: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 200px;
+            height: 10px;
+            background: rgba(255, 255, 255, 0.1);
+            border-radius: 5px;
+            overflow: hidden;
+            display: none;
+            border: 1px solid rgba(255,215,0,0.5);
+        }
+        #bonusBar {
+            height: 100%;
+            width: 100%;
+            background: linear-gradient(90deg, #ffd700, #ff8c00);
+            box-shadow: 0 0 10px #ffd700;
+        }
+    </style>
+</head>
+<body class="flex items-center justify-center h-screen">
+
+    <div id="loading">
+        <div class="spinner"></div>
+        <p class="mt-4 font-medium text-lg text-white">Sistem hazırlanır...</p>
+    </div>
+
+    <div class="relative shadow-2xl overflow-hidden rounded-xl border-4 border-zinc-800 bg-black">
+        <canvas id="gameCanvas"></canvas>
+        
+        <div id="bonusContainer">
+            <div id="bonusBar"></div>
+            <div class="absolute inset-0 flex items-center justify-center text-[8px] font-bold text-white uppercase tracking-tighter">2X BONUS</div>
+        </div>
+
+        <div class="absolute top-4 left-6 text-white pointer-events-none select-none flex flex-col gap-1">
+            <div class="text-3xl font-black drop-shadow-md">XAL: <span id="scoreDisplay" class="text-yellow-400">0</span></div>
+            <div class="text-xl font-bold opacity-90">REKORD: <span id="highScoreDisplay" class="text-emerald-400">0</span></div>
+            <div class="text-xs font-bold opacity-60 uppercase tracking-widest">Sürət: <span id="speedDisplay">1.0</span>x</div>
+        </div>
+
+        <div id="noHandWarning" class="absolute bottom-10 left-1/2 -translate-x-1/2 bg-red-600/90 text-white px-4 py-2 rounded-lg text-sm font-bold animate-pulse hidden">
+            ⚠️ ƏLİNİZİ GÖSTƏRİN
+        </div>
+        
+        <div id="instructions" class="absolute inset-0 flex items-center justify-center text-white bg-black/95 hidden z-20 cursor-pointer">
+            <div class="text-center p-8 rounded-2xl border-2 border-zinc-700 shadow-2xl transform scale-110 pointer-events-none">
+                <h1 class="text-4xl font-black mb-2 text-red-500">OYUN BİTDİ!</h1>
+                <p class="text-2xl mb-1 text-white">Xal: <span id="finalScore" class="text-yellow-400 font-bold">0</span></p>
+                <p class="text-lg mb-6 opacity-75 text-white">Rekord: <span id="finalHigh">0</span></p>
+                <div class="bg-white text-black px-6 py-3 rounded-full font-black animate-pulse uppercase">
+                    KLİKLƏ VƏ BAŞLA
+                </div>
+            </div>
+        </div>
+
+        <div id="startPrompt" class="absolute inset-0 flex items-center justify-center text-white bg-black/40 z-10 pointer-events-none">
+            <div class="text-center bg-blue-600/50 px-8 py-4 rounded-2xl shadow-xl border border-blue-400">
+                <p class="text-xl font-bold">Barmağınızı göstərərək başlayın</p>
+            </div>
+        </div>
+    </div>
+
+    <video id="video" playsinline></video>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const video = document.getElementById('video');
+        const loadingDiv = document.getElementById('loading');
+        const scoreDisplay = document.getElementById('scoreDisplay');
+        const highScoreDisplay = document.getElementById('highScoreDisplay');
+        const speedDisplay = document.getElementById('speedDisplay');
+        const instructions = document.getElementById('instructions');
+        const finalScoreText = document.getElementById('finalScore');
+        const finalHighText = document.getElementById('finalHigh');
+        const startPrompt = document.getElementById('startPrompt');
+        const noHandWarning = document.getElementById('noHandWarning');
+        const bonusContainer = document.getElementById('bonusContainer');
+        const bonusBar = document.getElementById('bonusBar');
+
+        canvas.width = 800;
+        canvas.height = 500;
+
+        // ==== New game: Finger Paddle Bounce ====
+        // Paddle on the left controlled by the index finger y position.
+        // Keep UI & hand-tracking logic intact; replace the original "bird" gameplay with this paddle-ball game.
+
+        // keep some previously defined names (so nothing outside script structure is changed)
+        let bird = { x: 100, y: 250, radius: 18, color: '#f59e0b', rotation: 0, wingPhase: 0, eyeBlink: 0 };
+
+        let obstacles = [];
+        let bonuses = [];
+        let score = 0;
+        let obstaclesPassedCount = 0;
+        let nextBonusThreshold = 10;
+        let bonusStep = 10;
+        
+        let highScore = localStorage.getItem('birdHighScore') || 0;
+        let gameSpeed = 4;
+        let isGameOver = false;
+        let isGameStarted = false;
+        let lastTargetY = 250;
+        let currentHandLandmarks = null;
+        
+        let isDoublePoints = false;
+        let doublePointsTimer = 0;
+        const DOUBLE_DURATION = 10000;
+
+        highScoreDisplay.innerText = highScore;
+
+        // Paddle and ball state
+        const paddle = {
+            x: 40,
+            y: canvas.height / 2,
+            width: 18,
+            height: 110,
+            color: '#f59e0b',
+            speedLerp: 0.22
+        };
+
+        const ball = {
+            x: canvas.width / 2,
+            y: canvas.height / 2,
+            r: 10,
+            vx: 0,
+            vy: 0,
+            baseSpeed: 5
+        };
+
+        // Bonuses for this game (appear occasionally)
+        // Each bonus is an object {x, y, r, vx}
+        
+        const hands = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+        });
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 0,
+            minDetectionConfidence: 0.6,
+            minTrackingConfidence: 0.6
+        });
+
+        hands.onResults((results) => {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                currentHandLandmarks = results.multiHandLandmarks[0];
+                const indexFinger = currentHandLandmarks[8];
+                lastTargetY = indexFinger.y * canvas.height;
+                noHandWarning.classList.add('hidden');
+
+                if (!isGameStarted && !isGameOver) {
+                    isGameStarted = true;
+                    startPrompt.classList.add('hidden');
+                    // Launch ball on first detection
+                    if (ball.vx === 0 && ball.vy === 0) {
+                        // random initial direction to the right
+                        const angle = (Math.random() * Math.PI / 3) - (Math.PI/6); // -30..30 degrees
+                        ball.vx = ball.baseSpeed * Math.cos(angle);
+                        ball.vy = ball.baseSpeed * Math.sin(angle);
+                        // small chance to send slightly leftwards so paddle must intercept immediately
+                        if (Math.random() < 0.15) ball.vx *= -1;
+                    }
+                }
+            } else {
+                currentHandLandmarks = null;
+                if (isGameStarted && !isGameOver) {
+                    noHandWarning.classList.remove('hidden');
+                }
+            }
+        });
+
+        const camera = new Camera(video, {
+            onFrame: async () => { await hands.send({ image: video }); },
+            width: 640, height: 480
+        });
+
+        async function init() {
+            try {
+                await camera.start();
+                loadingDiv.style.display = 'none';
+                requestAnimationFrame(gameLoop);
+            } catch (e) {
+                alert("Kamera xətası!");
+            }
+        }
+
+        // reuse createObstacle (left as-is) but it's unused in this game
+        function createObstacle() {
+            const gap = Math.max(130, 190 - (score * 1.5)); 
+            const minHeight = 50;
+            const height = Math.random() * (canvas.height - gap - minHeight * 2) + minHeight;
+            const obsX = canvas.width;
+            
+            obstacles.push({
+                x: obsX,
+                topHeight: height,
+                bottomY: height + gap,
+                width: 70,
+                passed: false
+            });
+        }
+
+        const restartGame = () => {
+            if (isGameOver) {
+                isGameOver = false;
+                score = 0;
+                obstaclesPassedCount = 0;
+                nextBonusThreshold = 10;
+                bonusStep = 10;
+                gameSpeed = 4;
+                bird.y = 250;
+                bird.rotation = 0;
+                bird.wingPhase = 0;
+                lastTargetY = 250;
+                obstacles = [];
+                bonuses = [];
+                isDoublePoints = false;
+                doublePointsTimer = 0;
+                
+                bonusContainer.style.display = 'none';
+                instructions.classList.add('hidden');
+                scoreDisplay.innerText = score;
+                speedDisplay.innerText = "1.0";
+                
+                // Reset paddle & ball
+                paddle.y = canvas.height / 2;
+                ball.x = canvas.width / 2;
+                ball.y = canvas.height / 2;
+                ball.vx = 0;
+                ball.vy = 0;
+                
+                isGameStarted = true; 
+            }
+        };
+
+        window.addEventListener('mousedown', restartGame);
+
+        function spawnBonus() {
+            // spawn a gold orb that moves leftwards; if paddle collects -> activate double points
+            bonuses.push({
+                x: canvas.width + 40,
+                y: Math.random() * (canvas.height - 80) + 40,
+                radius: 14,
+                vx: - (2 + Math.random() * 2)
+            });
+        }
+
+        let bonusSpawnTimer = 0;
+        function update(deltaTime) {
+            if (!isGameStarted || isGameOver) return;
+
+            if (isDoublePoints) {
+                doublePointsTimer -= deltaTime;
+                const percent = (doublePointsTimer / DOUBLE_DURATION) * 100;
+                bonusBar.style.width = Math.max(0, percent) + "%";
+                if (doublePointsTimer <= 0) {
+                    isDoublePoints = false;
+                    bonusContainer.style.display = 'none';
+                }
+            }
+
+            // Paddle follows the lastTargetY (index finger vertical position)
+            paddle.y += (lastTargetY - paddle.y) * paddle.speedLerp;
+            // Clamp paddle
+            paddle.y = Math.max(paddle.height / 2, Math.min(canvas.height - paddle.height / 2, paddle.y));
+
+            // Move ball
+            if (ball.vx === 0 && ball.vy === 0) {
+                // idle, wait for first launch
+            } else {
+                ball.x += ball.vx * (deltaTime / 16.67); // normalize to ~60fps
+                ball.y += ball.vy * (deltaTime / 16.67);
+
+                // Collide with top/bottom
+                if (ball.y - ball.r <= 0) {
+                    ball.y = ball.r;
+                    ball.vy *= -1;
+                }
+                if (ball.y + ball.r >= canvas.height) {
+                    ball.y = canvas.height - ball.r;
+                    ball.vy *= -1;
+                }
+
+                // Collide with right wall: bounce back with slight speed increase
+                if (ball.x + ball.r >= canvas.width) {
+                    ball.x = canvas.width - ball.r;
+                    ball.vx *= -1;
+                    // small randomness
+                    ball.vy += (Math.random() - 0.5) * 1.2;
+                    ball.vx *= 1.03;
+                }
+
+                // Collide with paddle
+                if (ball.x - ball.r <= paddle.x + paddle.width) {
+                    if (ball.y >= paddle.y - paddle.height / 2 - 4 && ball.y <= paddle.y + paddle.height / 2 + 4) {
+                        // hit the paddle: reflect and add spin based on where it hit
+                        ball.x = paddle.x + paddle.width + ball.r;
+                        const relative = (ball.y - paddle.y) / (paddle.height / 2); // -1 .. 1
+                        const angle = relative * (Math.PI / 3); // -60..60 degrees
+                        const speed = Math.hypot(ball.vx, ball.vy) * 1.02 + 0.1; // slightly increase speed
+                        ball.vx = Math.abs(speed * Math.cos(angle));
+                        ball.vy = speed * Math.sin(angle);
+
+                        // Score on successful paddle hit
+                        score += isDoublePoints ? 2 : 1;
+                        scoreDisplay.innerText = score;
+
+                        // Update speed display mapped to an approximate multiplier
+                        gameSpeed = Math.min(14, 4 + score * 0.2);
+                        speedDisplay.innerText = (gameSpeed / 4).toFixed(1);
+
+                        // occasionally spawn a bonus after some hits
+                        obstaclesPassedCount++;
+                        if (obstaclesPassedCount % 7 === 0 && Math.random() > 0.25) spawnBonus();
+
+                        if (score > highScore) {
+                            highScore = score;
+                            localStorage.setItem('birdHighScore', highScore);
+                            highScoreDisplay.innerText = highScore;
+                        }
+                    }
+                }
+
+                // Missed paddle -> game over
+                if (ball.x + ball.r < 0) {
+                    endGame();
+                }
+            }
+
+            // Update bonuses
+            for (let i = bonuses.length - 1; i >= 0; i--) {
+                bonuses[i].x += bonuses[i].vx * (deltaTime / 16.67);
+                // check collection by paddle (simple rectangle collision)
+                if (bonuses[i].x - bonuses[i].radius <= paddle.x + paddle.width &&
+                    bonuses[i].x + bonuses[i].radius >= paddle.x &&
+                    bonuses[i].y >= paddle.y - paddle.height/2 &&
+                    bonuses[i].y <= paddle.y + paddle.height/2) {
+
+                    isDoublePoints = true;
+                    doublePointsTimer = DOUBLE_DURATION;
+                    bonusContainer.style.display = 'block';
+                    bonuses.splice(i, 1);
+                    continue;
+                }
+                if (bonuses[i].x + bonuses[i].radius < -50) bonuses.splice(i, 1);
+            }
+
+            // occasionally spawn bonuses if none exist
+            bonusSpawnTimer -= deltaTime;
+            if (bonusSpawnTimer <= 0) {
+                if (Math.random() < 0.28) spawnBonus();
+                bonusSpawnTimer = 3000 + Math.random() * 4000;
+            }
+        }
+
+        function endGame() {
+            if (isGameOver) return;
+            isGameOver = true;
+            isGameStarted = false;
+            finalScoreText.innerText = score;
+            finalHighText.innerText = highScore;
+            instructions.classList.remove('hidden');
+            noHandWarning.classList.add('hidden');
+
+            // stop ball
+            ball.vx = 0;
+            ball.vy = 0;
+        }
+
+        // Reuse drawWing (left intact) though not used heavily in this game
+        function drawWing(ctx, x, y, size, phase, color) {
+            ctx.save();
+            ctx.translate(x, y);
+            const angle = Math.sin(phase) * 1.2; 
+            ctx.rotate(angle);
+            ctx.fillStyle = color;
+            ctx.beginPath();
+            for (let i = 0; i < 3; i++) {
+                ctx.save();
+                ctx.rotate(i * 0.2);
+                ctx.moveTo(0, 0);
+                ctx.quadraticCurveTo(-size * 1.5, -size * 0.8, -size * 2, 0);
+                ctx.quadraticCurveTo(-size * 1.5, size * 0.8, 0, 0);
+                ctx.fill();
+                ctx.restore();
+            }
+            ctx.restore();
+        }
+
+        function draw() {
+            // Background
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // Draw bonuses
+            bonuses.forEach(b => {
+                ctx.save();
+                ctx.shadowBlur = 18;
+                ctx.shadowColor = '#ffd700';
+                ctx.fillStyle = '#ffd700';
+                ctx.beginPath();
+                ctx.arc(b.x, b.y, b.radius, 0, Math.PI*2);
+                ctx.fill();
+                ctx.fillStyle = '#000';
+                ctx.font = 'bold 12px Arial';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText('2X', b.x, b.y);
+                ctx.restore();
+            });
+
+            // Draw paddle
+            ctx.save();
+            ctx.fillStyle = paddle.color;
+            ctx.strokeStyle = '#ffffff20';
+            ctx.lineWidth = 2;
+            const px = paddle.x;
+            const py = paddle.y - paddle.height / 2;
+            // rounded rect
+            roundRect(ctx, px, py, paddle.width, paddle.height, 8, true, false);
+            // small highlight
+            ctx.fillStyle = 'rgba(255,255,255,0.04)';
+            roundRect(ctx, px+2, py+10, paddle.width-4, paddle.height-20, 6, true, false);
+            ctx.restore();
+
+            // Draw ball
+            ctx.save();
+            if (isDoublePoints) {
+                ctx.shadowBlur = 20;
+                ctx.shadowColor = '#ffd700';
+                ctx.fillStyle = '#ffd700';
+                ctx.strokeStyle = '#fff';
+            } else {
+                ctx.shadowBlur = 8;
+                ctx.shadowColor = '#00d4ff';
+                ctx.fillStyle = '#00d4ff';
+                ctx.strokeStyle = '#fff';
+            }
+            ctx.beginPath();
+            ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.restore();
+
+            // Skeletal hand drawing (mirror horizontally)
+            if (currentHandLandmarks) {
+                ctx.save();
+                const mirroredLandmarks = currentHandLandmarks.map(l => ({ 
+                    x: (1 - l.x) * canvas.width, 
+                    y: l.y * canvas.height 
+                }));
+
+                ctx.strokeStyle = '#00d4ff';
+                ctx.lineWidth = 3;
+                ctx.lineCap = 'round';
+                ctx.shadowBlur = 10;
+                ctx.shadowColor = '#00d4ff';
+
+                // HAND_CONNECTIONS is provided by mediapipe drawing_utils; keep using it as before
+                if (typeof HAND_CONNECTIONS !== 'undefined') {
+                    HAND_CONNECTIONS.forEach(([i, j]) => {
+                        ctx.beginPath();
+                        ctx.moveTo(mirroredLandmarks[i].x, mirroredLandmarks[i].y);
+                        ctx.lineTo(mirroredLandmarks[j].x, mirroredLandmarks[j].y);
+                        ctx.stroke();
+                    });
+                } else if (window.HAND_CONNECTIONS) {
+                    window.HAND_CONNECTIONS.forEach(([i, j]) => {
+                        ctx.beginPath();
+                        ctx.moveTo(mirroredLandmarks[i].x, mirroredLandmarks[i].y);
+                        ctx.lineTo(mirroredLandmarks[j].x, mirroredLandmarks[j].y);
+                        ctx.stroke();
+                    });
+                }
+
+                // joints
+                ctx.fillStyle = '#ffffff';
+                mirroredLandmarks.forEach(point => {
+                    ctx.beginPath();
+                    ctx.arc(point.x, point.y, 4, 0, Math.PI * 2);
+                    ctx.fill();
+                });
+                ctx.restore();
+            }
+
+            // HUD / small decorative elements (kept minimal so original layout remains)
+        }
+
+        function roundRect(ctx, x, y, w, h, r, fill, stroke) {
+            if (typeof r === 'undefined') r = 5;
+            if (typeof stroke === 'undefined') stroke = true;
+            if (typeof fill === 'undefined') fill = false;
+            ctx.beginPath();
+            ctx.moveTo(x + r, y);
+            ctx.arcTo(x + w, y, x + w, y + h, r);
+            ctx.arcTo(x + w, y + h, x, y + h, r);
+            ctx.arcTo(x, y + h, x, y, r);
+            ctx.arcTo(x, y, x + w, y, r);
+            ctx.closePath();
+            if (fill) ctx.fill();
+            if (stroke) ctx.stroke();
+        }
+
+        let lastTime = 0;
+        function gameLoop(timestamp) {
+            const deltaTime = Math.min(40, timestamp - lastTime || 16.67); // cap delta to avoid big jumps
+            lastTime = timestamp;
+            update(deltaTime);
+            draw();
+            requestAnimationFrame(gameLoop);
+        }
+
+        // initialize with the same call as original
+        init();
+    </script>
+</body>
+</html>
